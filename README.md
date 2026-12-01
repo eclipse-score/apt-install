@@ -73,15 +73,21 @@ on Ubuntu 24.04, with a manual trigger for trials. Scheduling can be delayed;
 use the recorded UTC timestamps to compare times of day. Allow at least two weeks
 before interpreting the results. The schedule activates after merge to the default branch.
 
-Eight fresh runners compare plain apt, the action without caching, a cache miss
-and a cache hit, each with and without an explicit apt update. The apt baseline
+The benchmark installs `qemu-system qemu-utils`, the QEMU set used by SCORE's
+shared Bazel workflow. With about 25 packages and 140 MB of downloads, it is large
+enough for a cache to matter. Eight fresh runners compare plain apt, the action
+without caching, a cache miss and a cache hit, each with and without an explicit
+apt update. The apt baseline
 keeps the runner's man-db settings; the action uses its defaults. A temporary
 copy of the action forwards a unique cache version per run/attempt/update setting
 and exposes cache status and package versions. Cold runs seed the subsequent warm
 runs, including when only failed warm jobs are retried. Dependencies are prepared
-in an untimed pass that skips installation. Unexpected cache results,
-preinstalled Graphviz and failed SVG renders are
-recorded as failures. The published action is unchanged.
+in an untimed pass that skips installation. Unexpected cache results and
+preinstalled packages are recorded as failures. A cache restore copies files
+without registering packages with dpkg, so each run verifies QEMU itself:
+`qemu-img` creates and checks an image, and `qemu-system-x86_64` starts a machine,
+which loads its accelerator module and SeaBIOS firmware. The published action is
+unchanged.
 
 Timing includes installation, cache restore/save and step transitions, excluding
 checkout, action downloads, verification and provisioning. Jobs time out after
@@ -91,8 +97,11 @@ so this compares actual action behavior, including those differences.
 
 Raw JSON and cumulative JSON/CSV/report artifacts are retained for 90 days.
 Each summary searches all artifact pages for the latest history on the same branch, deduplicates
-observations and reports the last 14 days: success/failure counts, mean, median,
-nearest-rank p95 and the fraction strictly above 60 seconds. API errors fail the
+observations and reports the last 14 days in the job summary: per variant the
+duration in this run, the median and its difference to plain apt, the nearest-rank
+p95, the success rate and the share above 60 seconds, followed by the latest error
+of each failing variant. Changing the package set or the data schema starts a new
+history. API errors fail the
 summary rather than silently dropping history. Serialized runs prevent lost
 updates. Runner image/version, commit, timestamps, package versions and diagnostic
 errors remain in the raw data for analysis by hour or runner image. Cumulative
