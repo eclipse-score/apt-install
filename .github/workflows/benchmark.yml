@@ -28,6 +28,11 @@ concurrency:
   group: apt-install-benchmark
   cancel-in-progress: false
 
+env:
+  # The QEMU set installed by SCORE's shared Bazel workflow: about 25 packages
+  # and 140 MB of downloads, large enough for a cache to matter.
+  PACKAGES: qemu-system qemu-utils
+
 jobs:
   measure:
     name: ${{ matrix.method }} / update=${{ matrix.update }}
@@ -57,13 +62,14 @@ jobs:
         if: matrix.method == 'plain'
         run: |
           if [[ "$APT_UPDATE" == true ]]; then sudo apt-get update; fi
-          sudo apt-get install -y --no-install-recommends graphviz
+          # Word splitting turns the space-separated list into arguments.
+          sudo apt-get install -y --no-install-recommends $PACKAGES
       - name: Install with action
         id: action
         if: matrix.method != 'plain'
         uses: ./.benchmark-action
         with:
-          packages: graphviz
+          packages: ${{ env.PACKAGES }}
           cache: ${{ startsWith(matrix.method, 'cache-') && 'true' || 'false' }}
           apt_update: ${{ matrix.update }}
           recommends: "false"

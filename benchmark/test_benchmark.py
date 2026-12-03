@@ -25,12 +25,16 @@ from datetime import datetime, timedelta, timezone
 
 import benchmark
 
+PACKAGES = "qemu-system qemu-utils"
+BASELINE = "| Plain `apt-get install` (baseline) |"
+
 
 def observation(duration=10, outcome="success", **extra):
     return dict(
-        schema=1, run_id="123", attempt="1", method="plain", apt_update="false",
+        schema=2, run_id="123", attempt="1", packages=PACKAGES, method="plain", apt_update="false",
         recorded_at=datetime.now(timezone.utc).isoformat(),
-        duration_seconds=duration, outcome=outcome, **extra,
+        duration_seconds=duration, outcome=outcome,
+        errors=[] if outcome == "success" else ["installation step did not succeed"], **extra,
     )
 
 
@@ -79,22 +83,22 @@ class BenchmarkTest(unittest.TestCase):
         rows = [observation(d) for d in (1, 2, 60, 100)]
         rows.append(observation(999, "failure"))
         report = benchmark.summary(rows)
-        self.assertIn("| false | plain | 4 | 1 | 40.75 | 31.00 | 100.00 | 25.0% |", report)
+        self.assertIn(f"{BASELINE} – | 31.0 | baseline | 100.0 | ⚠️ 4/5 | 25 % |", report)
 
     def test_summary_limits_window_without_erasing_retained_history(self):
         old = observation(999)
         old["recorded_at"] = (datetime.now(timezone.utc) - timedelta(days=15)).isoformat()
         report = benchmark.summary([old, observation(5)])
-        self.assertIn("| false | plain | 1 | 0 | 5.00 | 5.00 | 5.00 | 0.0% |", report)
+        self.assertIn(f"{BASELINE} – | 5.0 | baseline | 5.0 | 1/1 | 0 % |", report)
 
     def test_unexpected_cache_miss_is_persisted_as_failure(self):
         env = dict(METHOD="cache-hit", CACHE_HIT="false", APT_UPDATE="false",
                    INSTALL_OUTCOME="success", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
-                   GITHUB_SHA="abc")
+                   GITHUB_SHA="abc", PACKAGES=PACKAGES)
         with tempfile.TemporaryDirectory() as directory, chdir(directory), patch.dict(os.environ, env), \
                 patch.object(benchmark, "command", return_value="candidate"), \
                 patch.object(benchmark.subprocess, "run", return_value=subprocess.CompletedProcess(
-                    [], 0, stdout="<svg></svg>", stderr="dot version")):
+                    [], 0, stdout="QEMU emulator version 8.2.2", stderr="")):
             Path("benchmark-start.json").write_text(json.dumps({
                 "started_at": "2026-01-01T00:00:00+00:00", "monotonic_ns": 0,
             }))
@@ -108,15 +112,17 @@ class BenchmarkTest(unittest.TestCase):
         row = observation()
         older = observation(20)
         older["run_id"] = "122"
+        graphviz = {**observation(), "run_id": "121", "packages": "graphviz"}
         with tempfile.TemporaryDirectory() as directory, chdir(directory), \
-                patch.object(benchmark, "restore_history", return_value=[older, row]):
+                patch.object(benchmark, "restore_history", return_value=[graphviz, older, row]):
             Path("raw").mkdir()
             Path("raw/benchmark-result.json").write_text(json.dumps(row))
             benchmark.summarize("raw", True)
             history = json.loads(Path("benchmark-history.json").read_text())
             self.assertEqual(len(history), 2)
             self.assertEqual({r["run_id"] for r in history}, {"122", "123"})
-            self.assertIn("received 1 of 8", Path("benchmark-summary.md").read_text())
+            self.assertIn("This run has no measurement for: action-no-cache / update=false",
+                          Path("benchmark-summary.md").read_text())
 
     def test_retry_keeps_both_attempts_without_flagging_complete_variants_as_missing(self):
         rows = []
@@ -131,7 +137,35 @@ class BenchmarkTest(unittest.TestCase):
                 (path / "benchmark-result.json").write_text(json.dumps(row))
             benchmark.summarize("raw", False)
             self.assertEqual(len(json.loads(Path("benchmark-history.json").read_text())), 10)
-            self.assertNotIn("WARNING", Path("benchmark-summary.md").read_text())
+            self.assertNotIn("no measurement", Path("benchmark-summary.md").read_text())
+
+    def test_incomplete_cache_restore_fails_verification_and_is_explained_in_summary(self):
+        env = dict(METHOD="cache-hit", CACHE_HIT="true", APT_UPDATE="false",
+                   INSTALL_OUTCOME="success", GITHUB_RUN_ID="124", GITHUB_RUN_ATTEMPT="1",
+                   GITHUB_SHA="abc", PACKAGES=PACKAGES)
+
+        def qemu(args, **kwargs):
+            if "-machine" in args:
+                raise subprocess.CalledProcessError(
+                    1, args, stderr="qemu: could not load PC BIOS 'bios-256k.bin'")
+            return subprocess.CompletedProcess(args, 0, stdout="QEMU emulator version 8.2.2\n")
+
+        with tempfile.TemporaryDirectory() as directory, chdir(directory), patch.dict(os.environ, env), \
+                patch.object(benchmark, "command", return_value="Installed: (none)"), \
+                patch.object(benchmark.subprocess, "run", side_effect=qemu):
+            Path("benchmark-start.json").write_text(json.dumps({
+                "started_at": "2026-01-01T00:00:00+00:00", "monotonic_ns": 0,
+            }))
+            with self.assertRaisesRegex(RuntimeError, "could not load PC BIOS"):
+                benchmark.record()
+            failed = json.loads(Path("benchmark-result.json").read_text())
+        failed["recorded_at"] = datetime.now(timezone.utc).isoformat()
+        rows = [observation(10), {**observation(20), "method": "cache-miss"}, failed]
+        report = benchmark.summary(rows, [failed])
+        self.assertIn("| Action, cache miss (fills cache) | – | 20.0 | 🔴 +10.0 s (+100 %) |", report)
+        self.assertIn("| Action, cache hit (restores cache) | ❌ failed | – | – | – | ⚠️ 0/1 | – |", report)
+        self.assertIn("| Action, cache hit (restores cache) | no | 1 | "
+                      "Machine start failed: qemu: could not load PC BIOS 'bios-256k.bin' |", report)
 
 
 if __name__ == "__main__":
