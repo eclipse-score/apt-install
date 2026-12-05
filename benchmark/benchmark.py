@@ -11,99 +11,141 @@
 # SPDX-License-Identifier: Apache-2.0
 # *******************************************************************************
 
-"""Measure the real action on hosted runners and retain independently usable data."""
+"""Measure the action on GitHub-hosted runners and keep the data reusable.
+
+.github/workflows/benchmark.yml calls one operation per step:
+
+- `prepare` selects the cache entry and downloads the actions apt-install uses.
+- `start` begins the measurement.
+- `record` ends it, verifies QEMU and writes `benchmark-result.json`.
+- `summarize` merges the results into the history and writes the report.
+
+.github/workflows/test.yml installs the same packages and calls `verify`, so the
+self test checks the action with the workload the benchmark measures.
+"""
 
 import argparse
 import csv
 import json
 import math
 import os
-from pathlib import Path
 import re
 import statistics
 import subprocess
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from collections.abc import Iterable, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
-SCHEMA = 2
+# Bump when the recorded fields change; a new schema starts a new history.
+SCHEMA = 3
 WINDOW_DAYS = 14
 METHODS = {
-    "plain": "Plain `apt-get install` (baseline)",
-    "action-no-cache": "Action, cache off",
+    "plain": "Plain `apt-get update` and `install` (baseline)",
+    "plain-no-update": "Plain `apt-get install` with the image's package lists",
+    "action-no-cache": "Action, `cache-restore: false`",
     "cache-miss": "Action, cache miss (fills cache)",
-    "cache-hit": "Action, cache hit (restores cache)",
+    "cache-hit": "Action, cache hit",
 }
-UPDATES = {"false": "Without `apt-get update`", "true": "With `apt-get update`"}
+NO_SEED = "Not measured: no cache-miss seed of this run filled the cache."
+EXPECTED_CACHE_RESULTS = {"action-no-cache": "disabled", "cache-miss": "miss", "cache-hit": "hit"}
 
 
-def command(*args):
+Row = dict[str, Any]
+
+
+def command(*args: str) -> str:
     return subprocess.check_output(args, text=True).strip()
 
 
-def packages():
+def packages() -> list[str]:
     return os.environ["PACKAGES"].split()
 
 
-def prepare():
-    """Instrument a disposable copy, keeping the published action unchanged."""
-    source = Path("action.yml").read_text()
-    anchor = "    - name: Install packages with cache\n"
-    packages = "        packages: ${{ inputs.packages }}\n"
-    if source.count(anchor) != 1 or source.count(packages) != 1:
-        raise RuntimeError("Update benchmark instrumentation for the current action")
-    # Retried warm jobs reuse the successful seed even if its attempt was earlier.
+def step_output(line: str) -> None:
+    with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+        stream.write(line + "\n")
+
+
+def prepare() -> None:
+    """Choose the cache entry and download the action's dependencies untimed."""
+    # A retried cache-hit job must restore the entry of an earlier seed attempt.
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     if os.environ["METHOD"] == "cache-hit":
         with tempfile.TemporaryDirectory() as directory:
-            subprocess.run([
-                "gh", "run", "download", os.environ["GITHUB_RUN_ID"],
-                "--repo", os.environ["GITHUB_REPOSITORY"], "--pattern",
-                f"benchmark-raw-cache-miss-{os.environ['APT_UPDATE']}-*", "--dir", directory,
-            ], check=True)
-            seeds = [json.loads(p.read_text()) for p in Path(directory).rglob("benchmark-result.json")]
-            attempt = max(seeds, key=lambda seed: int(seed["attempt"]))["attempt"]
-    version = "benchmark-v1-{}-{}-{}".format(
-        os.environ["GITHUB_RUN_ID"], attempt, os.environ["APT_UPDATE"],
-    )
-    # Executing this composite prepares remote dependencies, but skips every
-    # installation step. Its downloads complete before the measurement starts.
+            # gh fails if no seed uploaded a result; the check below explains that.
+            subprocess.run(
+                [
+                    "gh",
+                    "run",
+                    "download",
+                    os.environ["GITHUB_RUN_ID"],
+                    "--repo",
+                    os.environ["GITHUB_REPOSITORY"],
+                    "--pattern",
+                    "benchmark-raw-cache-miss-*",
+                    "--dir",
+                    directory,
+                ],
+                check=False,
+            )
+            seeds = [
+                json.loads(p.read_text()) for p in Path(directory).rglob("benchmark-result.json")
+            ]
+            filled = [seed for seed in seeds if seed.get("outcome") == "success"]
+            if not filled:
+                # Without an entry there is no hit to measure; the seed's
+                # measurement already counts the failure.
+                print(f"::warning::{NO_SEED}")
+                step_output("blocked=true")
+                return
+            # Prefer the latest seed that filled the cache.
+            attempt = max(filled, key=lambda seed: int(seed["attempt"]))["attempt"]
+    step_output(f"cache-version=benchmark-{os.environ['GITHUB_RUN_ID']}-{attempt}")
+    # Running a composite with only skipped steps downloads the actions they
+    # use, so the measured run of the action does not include those downloads.
+    uses = re.findall(r"^\s+uses: (\S+)", Path("action.yml").read_text(), flags=re.MULTILINE)
     Path(".benchmark-dependencies").mkdir(exist_ok=True)
-    Path(".benchmark-dependencies/action.yml").write_text(re.sub(
-        r"^      if: .*$", "      if: ${{ false }}", source, flags=re.MULTILINE,
-    ))
-    source = source.replace(anchor, anchor + "      id: benchmark-cache\n")
-    source = source.replace(packages, packages + f'        version: "{version}"\n')
-    source = source.replace(
-        "runs:\n", "outputs:\n  cache-hit:\n    description: Observed upstream cache result\n"
-        "    value: ${{ steps.benchmark-cache.outputs.cache-hit }}\n"
-        "  package-versions:\n    description: Cached package versions\n"
-        "    value: ${{ steps.benchmark-cache.outputs.all-package-version-list }}\nruns:\n", 1,
+    Path(".benchmark-dependencies/action.yml").write_text(
+        "name: Benchmark dependencies\ndescription: Downloads the actions apt-install uses\n"
+        "runs:\n  using: composite\n  steps:\n"
+        + "".join(f"    - if: ${{{{ false }}}}\n      uses: {action}\n" for action in uses)
     )
-    Path(".benchmark-action").mkdir(exist_ok=True)
-    Path(".benchmark-action/action.yml").write_text(source)
 
 
-def start():
+def start() -> None:
+    """Record the start time on a runner without the packages."""
     # A preinstalled package would turn a measurement into a misleading no-op.
     for package in packages():
         installed = subprocess.run(
             ["dpkg-query", "-W", "-f=${Status}", package],
-            capture_output=True, text=True,
+            capture_output=True,
+            text=True,
         )
         if "install ok installed" in installed.stdout:
             raise RuntimeError(f"{package} is already installed on this runner image")
-    Path("benchmark-start.json").write_text(json.dumps({
-        "started_at": datetime.now(timezone.utc).isoformat(),
-        "monotonic_ns": time.monotonic_ns(),
-    }))
+    Path("benchmark-start.json").write_text(
+        json.dumps(
+            {
+                "started_at": datetime.now(UTC).isoformat(),
+                "monotonic_ns": time.monotonic_ns(),
+            }
+        )
+    )
 
 
-def check(purpose, *args, **kwargs):
+def check(purpose: str, *args: str, **kwargs: Any) -> str:
     """Run one verification step and report failures by purpose, not command line."""
     try:
         return subprocess.run(
-            args, capture_output=True, text=True, check=True, timeout=60, **kwargs,
+            args,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+            **kwargs,
         ).stdout
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"{purpose} failed: {exc.stderr.strip() or exc}") from exc
@@ -111,8 +153,8 @@ def check(purpose, *args, **kwargs):
         raise RuntimeError(f"{purpose} failed: {exc}") from exc
 
 
-def verify():
-    """Exercise QEMU as its users do; dpkg status is unreliable after cache restores."""
+def verify_qemu() -> str:
+    """Exercise QEMU as its users do; an installed package can still miss files."""
     version = check("QEMU version query", "qemu-system-x86_64", "--version").splitlines()[0]
     with tempfile.TemporaryDirectory() as directory:
         image = str(Path(directory, "probe.qcow2"))
@@ -121,91 +163,180 @@ def verify():
     # Starting a machine loads the TCG accelerator module and the SeaBIOS
     # firmware, which live in separate packages from the emulator binary.
     check(
-        "Machine start", "qemu-system-x86_64", "-machine", "q35", "-accel", "tcg",
-        "-display", "none", "-nodefaults", "-monitor", "stdio", input="quit\n",
+        "Machine start",
+        "qemu-system-x86_64",
+        "-machine",
+        "q35",
+        "-accel",
+        "tcg",
+        "-display",
+        "none",
+        "-nodefaults",
+        "-monitor",
+        "stdio",
+        input="quit\n",
     )
     return version
 
 
-def record():
+def verify() -> None:
+    """Check the action's outputs and that QEMU works, for the self test."""
+    errors = []
+    expected = os.environ.get("EXPECTED_CACHE_RESULT", "")
+    result = os.environ.get("CACHE_RESULT", "")
+    if expected and result != expected:
+        errors.append(f"cache result {result!r}, expected {expected!r}")
+    entries = os.environ.get("PACKAGE_VERSIONS", "")
+    installed = [entry.split("=", 1)[0] for entry in entries.split(",") if entry]
+    # The runner images lack these packages, so each must come from a .deb.
+    missing = [package for package in packages() if package not in installed]
+    if missing:
+        errors.append(f"not reported as installed: {' '.join(missing)}")
+    if installed:
+        # dpkg marks a package `installed` only after its postinst succeeded.
+        # dpkg-query fails for unknown names but still lists the known ones.
+        query = ["dpkg-query", "-W", "-f=${Package} ${Architecture} ${db:Status-Status}\n"]
+        listing = subprocess.run(
+            [*query, *installed], capture_output=True, text=True, check=False
+        ).stdout
+        native = subprocess.run(
+            ["dpkg", "--print-architecture"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        # The action names packages of foreign architectures with `:arch`.
+        statuses = {
+            name if arch in (native, "all") else f"{name}:{arch}": status
+            for name, arch, status in (line.split(" ", 2) for line in listing.splitlines())
+        }
+        unconfigured = [
+            f"{package} {statuses.get(package, 'unknown')}"
+            for package in installed
+            if statuses.get(package) != "installed"
+        ]
+        if unconfigured:
+            errors.append(f"not configured by dpkg: {', '.join(unconfigured)}")
+    try:
+        print(verify_qemu())
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    if errors:
+        raise RuntimeError("; ".join(errors))
+
+
+def apt_policy() -> str:
+    """Return `apt-cache policy` for the packages, or its error; a failure must not lose the row."""
+    result = subprocess.run(
+        ["apt-cache", "policy", *packages()], capture_output=True, text=True, check=False
+    )
+    return (result.stdout or result.stderr).strip()
+
+
+def record() -> None:
+    """Record duration, cache result and QEMU check as benchmark-result.json."""
     # End timing before verification; include cache save and action overhead.
     end = time.monotonic_ns()
     start_path = Path("benchmark-start.json")
     started = json.loads(start_path.read_text()) if start_path.exists() else {}
     method = os.environ["METHOD"]
-    hit = os.environ.get("CACHE_HIT", "")
+    result = os.environ.get("CACHE_RESULT", "")
+    blocked = os.environ.get("BLOCKED") == "true"
     errors = []
-    if not started:
-        errors.append("measurement did not start")
-    if os.environ.get("INSTALL_OUTCOME") != "success":
-        errors.append("installation step did not succeed")
-    if method in ("cache-hit", "cache-miss"):
-        if hit != ("true" if method == "cache-hit" else "false"):
-            errors.append(f"unexpected cache result: {hit!r}")
     version = ""
-    try:
-        version = verify()
-    except RuntimeError as exc:
-        errors.append(str(exc))
+    if blocked:
+        errors.append(NO_SEED)
+    else:
+        if not started:
+            errors.append("measurement did not start")
+        if os.environ.get("INSTALL_OUTCOME") != "success":
+            errors.append("installation step did not succeed")
+        if method in EXPECTED_CACHE_RESULTS and result != EXPECTED_CACHE_RESULTS[method]:
+            errors.append(f"unexpected cache result: {result!r}")
+        try:
+            version = verify_qemu()
+        except RuntimeError as exc:
+            errors.append(str(exc))
     row = {
         "schema": SCHEMA,
-        **{key: os.environ[env] for key, env in (
-            ("run_id", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT"), ("sha", "GITHUB_SHA"),
-        )},
+        **{
+            key: os.environ[env]
+            for key, env in (
+                ("run_id", "GITHUB_RUN_ID"),
+                ("attempt", "GITHUB_RUN_ATTEMPT"),
+                ("sha", "GITHUB_SHA"),
+            )
+        },
         "started_at": started.get("started_at"),
-        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "recorded_at": datetime.now(UTC).isoformat(),
         "packages": " ".join(packages()),
         "method": method,
-        "apt_update": os.environ["APT_UPDATE"],
         "runner_image": os.environ.get("ImageOS", ""),
         "runner_image_version": os.environ.get("ImageVersion", ""),
-        "duration_seconds": ((end - started["monotonic_ns"]) / 1e9) if started else None,
-        "cache_hit": hit,
-        "outcome": "failure" if errors else "success",
+        "duration_seconds": (
+            (end - started["monotonic_ns"]) / 1e9 if started and not blocked else None
+        ),
+        "cache_result": result,
+        "outcome": "blocked" if blocked else "failure" if errors else "success",
         "errors": errors,
         "tool_version": version,
-        # Shows whether dpkg registered the packages; file-only cache restores do not.
-        "apt_policy": command("apt-cache", "policy", *packages()),
-        "cached_package_versions": os.environ.get("PACKAGE_VERSIONS", ""),
+        "apt_policy": apt_policy(),
+        "package_versions": os.environ.get("PACKAGE_VERSIONS", ""),
     }
     Path("benchmark-result.json").write_text(json.dumps(row, indent=2) + "\n")
-    if errors:
+    if errors and not blocked:
         raise RuntimeError("; ".join(errors))
 
 
-def restore_history():
+def restore_history() -> list[Row]:
     """Read the latest history artifact; API errors must be visible."""
     repository = os.environ["GITHUB_REPOSITORY"]
-    pages = json.loads(command(
-        "gh", "api", "--paginate", "--slurp",
-        f"repos/{repository}/actions/artifacts?name=benchmark-history&per_page=100",
-    ))
+    pages = json.loads(
+        command(
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repository}/actions/artifacts?name=benchmark-history&per_page=100",
+        )
+    )
     artifacts = [
-        a for page in pages for a in page["artifacts"] if not a["expired"]
-        and a["workflow_run"]["head_branch"] == os.environ["GITHUB_REF_NAME"]
+        a
+        for page in pages
+        for a in page["artifacts"]
+        if not a["expired"] and a["workflow_run"]["head_branch"] == os.environ["GITHUB_REF_NAME"]
     ]
     if not artifacts:
         return []
-    latest = max(artifacts, key=lambda a: a["id"])
+    # Artifact IDs do not grow with time; the newest artifact is the latest history.
+    latest = max(artifacts, key=lambda a: a["created_at"])
     with tempfile.TemporaryDirectory() as directory:
-        subprocess.run([
-            "gh", "run", "download", str(latest["workflow_run"]["id"]),
-            "--repo", repository, "--name", "benchmark-history", "--dir", directory,
-        ], check=True)
+        subprocess.run(
+            [
+                "gh",
+                "run",
+                "download",
+                str(latest["workflow_run"]["id"]),
+                "--repo",
+                repository,
+                "--name",
+                "benchmark-history",
+                "--dir",
+                directory,
+            ],
+            check=True,
+        )
         return json.loads(Path(directory, "benchmark-history.json").read_text())
 
 
-def newest(rows):
+def newest(rows: Iterable[Row]) -> Row:
     return max(rows, key=lambda r: r["recorded_at"])
 
 
-def cell(text, limit=200):
+def cell(text: object, limit: int = 200) -> str:
     """Keep free-form error text from breaking the Markdown table."""
     text = " ".join(str(text).split()).replace("|", "\\|")
-    return text if len(text) <= limit else text[:limit - 1] + "…"
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def difference(median, baseline):
+def difference(median: float | None, baseline: float | None) -> str:
     if median is None or baseline is None:
         return "–"
     delta = median - baseline
@@ -214,89 +345,109 @@ def difference(median, baseline):
     return f"{marker} {delta:+.1f} s ({percent:+.0f} %)"
 
 
-def summary(rows, current=()):
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)).isoformat()
+def percentile(values: list[float], share: float) -> float:
+    return values[math.ceil(share * len(values)) - 1]
+
+
+def seconds(value: float) -> str:
+    return "∞ (failed)" if value == math.inf else f"{value:.1f}"
+
+
+def summary(rows: list[Row], current: Sequence[Row] = ()) -> str:
+    """Render the Markdown report for the rows of the last WINDOW_DAYS days."""
+    cutoff = (datetime.now(UTC) - timedelta(days=WINDOW_DAYS)).isoformat()
     rows = [r for r in rows if r["recorded_at"] >= cutoff]
     package_sets = sorted({r["packages"] for r in rows})
     lines = [
-        f"# APT install benchmark: `{' / '.join(package_sets)}`", "",
+        f"# APT install benchmark: `{' / '.join(package_sets)}`",
+        "",
         f"Install time on fresh GitHub-hosted Ubuntu runners over the last {WINDOW_DAYS} days "
-        f"({len({r['run_id'] for r in rows})} workflow runs). Lower is better.", "",
+        f"({len({r['run_id'] for r in rows})} workflow runs). Lower is better.",
+        "",
     ]
     if current:
-        missing = [
-            f"{method} / update={update}" for update in UPDATES for method in METHODS
-            if not any(r["method"] == method and r["apt_update"] == update for r in current)
-        ]
+        missing = [method for method in METHODS if not any(r["method"] == method for r in current)]
         if missing:
             lines += [f"> ⚠️ This run has no measurement for: {', '.join(missing)}.", ""]
+    lines += [
+        "| Method | This run (s) | Median (s) | vs. baseline | p95 (s) | Worst (s) "
+        "| Successful | >60 s |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
     failures = []
-    for update, heading in UPDATES.items():
-        lines += [
-            f"## {heading}", "",
-            "| Method | This run (s) | Median (s) | vs. plain apt | p95 (s) | Successful | >60 s |",
-            "|---|---:|---:|---:|---:|---:|---:|",
-        ]
-        baseline = None
-        for method, label in METHODS.items():
-            group = [r for r in rows if r["apt_update"] == update and r["method"] == method]
-            values = sorted(r["duration_seconds"] for r in group if r["outcome"] == "success")
-            median = statistics.median(values) if values else None
-            if method == "plain":
-                baseline = median
-            this_run = [r for r in current if r["apt_update"] == update and r["method"] == method]
-            now = "–"
-            if this_run:
-                row = newest(this_run)
-                now = f"{row['duration_seconds']:.1f}" if row["outcome"] == "success" else "❌ failed"
-            metrics = "– | – | –"
-            if values:
-                metrics = (
-                    f"{median:.1f} | {'baseline' if method == 'plain' else difference(median, baseline)} | "
-                    f"{values[math.ceil(.95 * len(values)) - 1]:.1f}"
+    blocked = []
+    baseline = None
+    for method, label in METHODS.items():
+        # A hit without a filled entry measures nothing; the seed's failure counts.
+        group = [r for r in rows if r["method"] == method and r["outcome"] != "blocked"]
+        if skipped := len([r for r in rows if r["method"] == method]) - len(group):
+            blocked.append(f"{label}: {skipped} not measured, because the seed failed.")
+        succeeded = sorted(r["duration_seconds"] for r in group if r["outcome"] == "success")
+        # A failed install is the worst case for the job that needed the packages.
+        observed = sorted(succeeded + [math.inf] * (len(group) - len(succeeded)))
+        median = statistics.median(succeeded) if succeeded else None
+        if method == "plain":
+            baseline = median
+        this_run = [r for r in current if r["method"] == method]
+        now = "–"
+        if this_run:
+            row = newest(this_run)
+            if row["outcome"] == "success":
+                now = f"{row['duration_seconds']:.1f}"
+            else:
+                now = "⏭️ no seed" if row["outcome"] == "blocked" else "❌ failed"
+        metrics = "– | – | – | –"
+        if observed:
+            metrics = " | ".join(
+                (
+                    f"{median:.1f}" if succeeded else "–",
+                    "baseline" if method == "plain" else difference(median, baseline),
+                    seconds(percentile(observed, 0.95)),
+                    seconds(observed[-1]),
                 )
-            share = f"{100 * sum(v > 60 for v in values) / len(values):.0f} %" if values else "–"
-            ok = f"{len(values)}/{len(group)}" if group else "–"
-            if len(values) < len(group):
-                ok = f"⚠️ {ok}"
-                failed = [r for r in group if r["outcome"] != "success"]
-                failures.append((label, update, len(failed), "; ".join(newest(failed)["errors"])))
-            lines.append(f"| {label} | {now} | {metrics} | {ok} | {share} |")
-        lines.append("")
+            )
+        share = f"{100 * sum(v > 60 for v in observed) / len(observed):.0f} %" if observed else "–"
+        ok = f"{len(succeeded)}/{len(group)}" if group else "–"
+        if len(succeeded) < len(group):
+            ok = f"⚠️ {ok}"
+            failed = [r for r in group if r["outcome"] != "success"]
+            failures.append((label, len(failed), "; ".join(newest(failed)["errors"])))
+        lines.append(f"| {label} | {now} | {metrics} | {ok} | {share} |")
+    lines.append("")
+    lines += [f"> ⏭️ {note}" for note in blocked] + ([""] if blocked else [])
     if failures:
+        lines += ["## Failures", "", "| Method | Failed | Latest error |", "|---|---:|---|"]
         lines += [
-            "## Failures", "",
-            "| Method | `apt-get update` | Failed | Latest error |",
-            "|---|---|---:|---|",
-        ]
-        lines += [
-            f"| {label} | {'yes' if update == 'true' else 'no'} | {count} | {cell(error or 'unknown')} |"
-            for label, update, count, error in failures
+            f"| {label} | {count} | {cell(error or 'unknown')} |"
+            for label, count, error in failures
         ]
         lines.append("")
     lines += [
-        "<details><summary>How to read this</summary>", "",
+        "<details><summary>How to read this</summary>",
+        "",
         "- **Time** runs from just before installation until it finishes, including cache"
         " restore and save. Checkout, action download, verification and runner provisioning"
         " are excluded.",
-        "- **Median**: typical duration. **p95**: 95 % of successful runs were at least this"
-        " fast (nearest rank). **>60 s**: share of successful runs slower than a minute.",
-        "- **vs. plain apt** compares medians. 🟢 at least 5 % faster, 🔴 at least 5 % slower,"
-        " ⚪ in between.",
-        "- Only successful runs count towards durations. A run fails if installation fails,"
-        " the cache reports an unexpected hit or miss, or the installed QEMU does not work:"
-        " `qemu-img` must create an image and `qemu-system-x86_64` must start a machine.",
+        "- **Median**: typical duration of successful runs. **p95** and **Worst** count failed"
+        " runs as infinitely slow, because the job that needed the packages failed."
+        " **>60 s**: share of runs slower than a minute or failed.",
+        "- **vs. baseline** compares medians with plain `apt-get update` and `install`."
+        " 🟢 at least 5 % faster, 🔴 at least 5 % slower, ⚪ in between.",
+        "- A run fails if installation fails, the action reports an unexpected cache result,"
+        " or the installed QEMU does not work: `qemu-img` must create an image and"
+        " `qemu-system-x86_64` must start a machine.",
         "- Plain apt keeps the runner's man-db settings; the action uses its default"
-        " `mandb: false`. The cache backend installs recommended packages despite"
-        " `recommends: false`, so cache rows may install more packages.",
+        " `mandb: false`.",
         "- Raw observations, runner images and package versions are in the `benchmark-history`"
         " artifact (JSON/CSV).",
-        "", "</details>",
+        "",
+        "</details>",
     ]
     return "\n".join(lines) + "\n"
 
 
-def summarize(directory, restore):
+def summarize(directory: str, restore: bool) -> None:
+    """Merge new results into the history and write the report."""
     history = restore_history() if restore else []
     current = [json.loads(p.read_text()) for p in Path(directory).rglob("benchmark-result.json")]
     if not current:
@@ -307,7 +458,7 @@ def summarize(directory, restore):
     # A retried summary must not count the same observations twice. Changing the
     # schema or the package set starts a new history.
     by_key = {
-        (r["run_id"], r["attempt"], r["method"], r["apt_update"]): r
+        (r["run_id"], r["attempt"], r["method"]): r
         for r in history + current
         if r["schema"] == SCHEMA and r["packages"] in package_sets
     }
@@ -327,13 +478,25 @@ def summarize(directory, restore):
     print(report)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "start", "record", "summarize"))
-    parser.add_argument("directory", nargs="?", default="measurements")
-    parser.add_argument("--restore-history", action="store_true")
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    operations = parser.add_subparsers(dest="operation", required=True)
+    steps = {function.__name__: function for function in (prepare, start, record, verify)}
+    for name, function in steps.items():
+        operations.add_parser(name, help=function.__doc__)
+    report = operations.add_parser("summarize", help=summarize.__doc__)
+    report.add_argument("directory", help="directory searched for benchmark-result.json files")
+    report.add_argument(
+        "--restore-history", action="store_true", help="merge the latest history artifact"
+    )
     args = parser.parse_args()
     if args.operation == "summarize":
         summarize(args.directory, args.restore_history)
     else:
-        globals()[args.operation]()
+        steps[args.operation]()
+
+
+if __name__ == "__main__":
+    main()

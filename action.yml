@@ -11,81 +11,134 @@
 # SPDX-License-Identifier: Apache-2.0
 # *******************************************************************************
 
-name: Install Packages
-description: This action installs specified packages.
+name: Install APT packages
+description: >-
+  Install APT packages from .deb files kept in the GitHub Actions cache, so a
+  cache hit does not depend on any Ubuntu mirror.
 
 inputs:
-  cache:
-    description: Use a cache to speed up the installation of packages.
-    default: "true"
-  mandb:
-    description: Update the mandb database after installing packages.
-    default: "false"
-  apt_update:
-    description: Run apt-get update before installing packages.
-    default: "false"
-  recommends:
-    description: Install recommended dependencies.
-    default: "false"
   packages:
-    description: List of packages to install, separated by spaces.
+    description: >-
+      Packages to install, one per line. Each entry is a package name with
+      optional `:arch`, followed by an optional `=version` or `/release`.
     required: true
+  recommends:
+    description: >-
+      Also install recommended packages, as `apt-get install` does by default.
+    default: "false"
+  cache-restore:
+    description: >-
+      Install from the Actions cache when it has the packages. `false`
+      downloads on every run.
+    default: "true"
+  cache-save:
+    description: >-
+      Save downloaded packages as a new cache entry. The default saves only on
+      the default branch, because its entries serve all branches and pull
+      requests, while an entry saved in a pull request serves only that pull
+      request.
+    # Scheduled runs always run on the default branch, whatever their event
+    # payload holds.
+    default: ${{ github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch }}
+  cache-version:
+    description: >-
+      Any text that becomes part of the cache key. Change it to start over with
+      fresh packages, or to keep apart the entries of jobs that set up apt
+      differently.
+    default: ""
+  mirrors:
+    description: >-
+      Ubuntu mirrors to download from, one URL per line, tried in order.
+      `default` stands for the runner's own mirrors. Empty means the runner's
+      mirrors, on amd64 runners that read them from /etc/apt/apt-mirrors.txt,
+      as GitHub-hosted runners do, followed by two fallback mirrors.
+    default: ""
+  mandb:
+    description: >-
+      Update the man page index after installing. It is slow and rarely needed
+      in CI, so any call with `false` switches it off for the rest of the job.
+    default: "false"
+
+outputs:
+  cache-result:
+    description: >-
+      `hit`, `miss` (downloaded, also after a cached entry did not install),
+      `fallback` (the download failed, an older entry was used) or `disabled`
+      (`cache-restore: false`).
+    value: ${{ steps.install.outputs.cache-result }}
+  package-versions:
+    description: >-
+      The packages this step installed or upgraded, as `package=version` pairs
+      separated by commas; packages of other architectures than the runner's
+      carry `:arch`. Packages whose version did not change are not listed.
+    value: ${{ steps.install.outputs.package-versions }}
 
 runs:
   using: composite
   steps:
-    # No cache implementation in this action, but input is present for compatibility
-
-    - name: Disable mandb updates (if available)
-      if: ${{ inputs.mandb == 'false' }}
+    # Fails fast on invalid inputs, before anything is restored or installed.
+    - name: Validate inputs and plan cache key
+      id: plan
       shell: bash
+      env:
+        INPUT_PACKAGES: ${{ inputs.packages }}
+        INPUT_CACHE_RESTORE: ${{ inputs.cache-restore }}
+        INPUT_CACHE_SAVE: ${{ inputs.cache-save }}
+        INPUT_RECOMMENDS: ${{ inputs.recommends }}
+        INPUT_MANDB: ${{ inputs.mandb }}
+        INPUT_CACHE_VERSION: ${{ inputs.cache-version }}
+        INPUT_MIRRORS: ${{ inputs.mirrors }}
       run: |
-        echo "⚙️  Handling man-db trigger setting..."
-        if command -v mandb >/dev/null 2>&1; then
-          MANDB_PATH="$(command -v mandb)"
-          echo "mandb found at ${MANDB_PATH}; stubbing to /bin/true"
-          sudo ln -sf /bin/true "${MANDB_PATH}"
-        else
-          echo "mandb not present on runner; nothing to disable"
-        fi
+        /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null ||
+          { echo "::error title=apt-install::Python 3.12 or newer is required as /usr/bin/python3"; exit 1; }
+        exec /usr/bin/python3 "$GITHUB_ACTION_PATH/src/apt_install.py" plan
 
-    - name: Update package lists
-      if: ${{ inputs.apt_update == 'true' }}
-      shell: bash
-      run: |
-        echo "::group::  Update package lists"
-        START_TS=$(date +%s)
-
-        echo "Running apt-get update..."
-        sudo apt-get update
-        echo "Package lists updated successfully."
-
-        END_TS=$(date +%s)
-        echo "apt-get update duration: $((END_TS - START_TS))s"
-        echo "::endgroup::"
+    # restore-keys finds the newest entry of an older runner image, which the
+    # install step only uses if the download fails. A cache service error counts
+    # as a miss. With only `cache-save`, the step just looks up the key, so an
+    # existing entry is not saved again.
+    - name: Restore cached packages
+      id: restore
+      if: steps.plan.outputs.lookup == 'true'
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.directory }}
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.restore == 'true' && steps.plan.outputs.restore-prefix || '' }}
+        lookup-only: ${{ steps.plan.outputs.restore != 'true' }}
 
     - name: Install packages
-      if: ${{ inputs.cache == 'false' }}
+      id: install
       shell: bash
-      run: |
-        echo "::group::  Install packages"
-        START_TS=$(date +%s)
+      env:
+        INPUT_PACKAGES: ${{ inputs.packages }}
+        INPUT_CACHE_RESTORE: ${{ inputs.cache-restore }}
+        INPUT_CACHE_SAVE: ${{ inputs.cache-save }}
+        INPUT_RECOMMENDS: ${{ inputs.recommends }}
+        INPUT_MANDB: ${{ inputs.mandb }}
+        INPUT_CACHE_VERSION: ${{ inputs.cache-version }}
+        INPUT_MIRRORS: ${{ inputs.mirrors }}
+        CACHE_DIRECTORY: ${{ steps.plan.outputs.directory }}
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        CACHE_MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+      # exec, so that signals on timeouts and cancellations reach Python.
+      run: exec /usr/bin/python3 "$GITHUB_ACTION_PATH/src/apt_install.py" install
 
-        echo "Installing packages: ${{ inputs.packages }}"
-        if [[ "${{ inputs.recommends }}" == "false" ]]; then
-          NORECOMMENDS="--no-install-recommends"
-        else
-          NORECOMMENDS=""
-        fi
-        sudo apt-get install -y $NORECOMMENDS ${{ inputs.packages }}
-        echo "Packages installed successfully."
-
-        END_TS=$(date +%s)
-        echo "apt-get install duration: $((END_TS - START_TS))s"
-        echo "::endgroup::"
-
-    - name: Install packages with cache
-      if: ${{ inputs.cache == 'true' }}
-      uses: awalsh128/cache-apt-pkgs-action@v1.4.3
+    # A failed save only costs the next run a download.
+    - name: Save downloaded packages
+      if: steps.install.outputs.save == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        packages: ${{ inputs.packages }}
+        path: ${{ steps.plan.outputs.directory }}
+        key: ${{ steps.plan.outputs.key }}
+
+    # The installed packages no longer need the files, which can take
+    # gigabytes in RUNNER_TEMP. apt leaves root-owned files among them.
+    - name: Remove downloaded packages
+      if: always() && steps.plan.outputs.directory != ''
+      shell: bash
+      env:
+        DIRECTORY: ${{ steps.plan.outputs.directory }}
+      run: sudo rm -rf "$DIRECTORY" "$DIRECTORY-fallback"

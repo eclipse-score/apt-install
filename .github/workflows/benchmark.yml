@@ -24,75 +24,90 @@ permissions:
   actions: read
 
 # Serialize history updates so two runs cannot append to the same predecessor.
+# Each branch keeps its own history.
 concurrency:
-  group: apt-install-benchmark
+  group: apt-install-benchmark-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   # The QEMU set installed by SCORE's shared Bazel workflow: about 25 packages
   # and 140 MB of downloads, large enough for a cache to matter.
-  PACKAGES: qemu-system qemu-utils
+  PACKAGES: |
+    qemu-system
+    qemu-utils
 
 jobs:
   measure:
-    name: ${{ matrix.method }} / update=${{ matrix.update }}
+    name: ${{ matrix.method }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        method: [plain, action-no-cache, cache-miss]
-        update: ["false", "true"]
+        method: [plain, plain-no-update, action-no-cache, cache-miss]
     env:
       METHOD: ${{ matrix.method }}
-      APT_UPDATE: ${{ matrix.update }}
     steps: &measurement
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prepare isolated cache
+        id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 benchmark/benchmark.py prepare
       - name: Prepare action dependencies without installing packages
-        if: matrix.method != 'plain'
+        if: ${{ !startsWith(matrix.method, 'plain') && steps.prepare.outputs.blocked != 'true' }}
         uses: ./.benchmark-dependencies
       - name: Start measurement
         run: python3 benchmark/benchmark.py start
+      # Installs stop before the job timeout, so a stalled mirror is recorded
+      # as a failed measurement instead of leaving no measurement at all.
       - name: Install with plain apt
         id: plain
-        if: matrix.method == 'plain'
+        if: startsWith(matrix.method, 'plain')
+        timeout-minutes: 12
         run: |
-          if [[ "$APT_UPDATE" == true ]]; then sudo apt-get update; fi
-          # Word splitting turns the space-separated list into arguments.
+          if [[ "$METHOD" == plain ]]; then sudo apt-get update; fi
+          # Word splitting turns the list, one package per line, into arguments.
           sudo apt-get install -y --no-install-recommends $PACKAGES
       - name: Install with action
         id: action
-        if: matrix.method != 'plain'
-        uses: ./.benchmark-action
+        if: ${{ !startsWith(matrix.method, 'plain') && steps.prepare.outputs.blocked != 'true' }}
+        timeout-minutes: 12
+        uses: ./
+        env:
+          # Pins the image part of the cache key, so the cache-hit job finds the
+          # seed's entry even if GitHub rolls out a new image in between.
+          ImageVersion: benchmark
         with:
           packages: ${{ env.PACKAGES }}
-          cache: ${{ startsWith(matrix.method, 'cache-') && 'true' || 'false' }}
-          apt_update: ${{ matrix.update }}
-          recommends: "false"
+          cache-restore: ${{ matrix.method != 'action-no-cache' }}
+          # The seed saves on every branch, so manual runs measure hits too.
+          cache-save: ${{ matrix.method == 'cache-miss' }}
+          cache-version: ${{ steps.prepare.outputs.cache-version }}
       - name: Record duration and verify installation
         if: always()
         env:
-          INSTALL_OUTCOME: ${{ matrix.method == 'plain' && steps.plain.outcome || steps.action.outcome }}
-          CACHE_HIT: ${{ steps.action.outputs.cache-hit }}
+          INSTALL_OUTCOME: ${{ startsWith(matrix.method, 'plain') && steps.plain.outcome || steps.action.outcome }}
+          BLOCKED: ${{ steps.prepare.outputs.blocked }}
+          CACHE_RESULT: ${{ steps.action.outputs.cache-result }}
           PACKAGE_VERSIONS: ${{ steps.action.outputs.package-versions }}
         run: python3 benchmark/benchmark.py record
       - name: Preserve raw measurement
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: benchmark-raw-${{ matrix.method }}-${{ matrix.update }}-${{ github.run_attempt }}
+          name: benchmark-raw-${{ matrix.method }}-${{ github.run_attempt }}
           path: benchmark-result.json
           retention-days: 90
           if-no-files-found: error
 
   warm-cache:
-    name: cache-hit / update=${{ matrix.update }}
+    name: ${{ matrix.method }}
     needs: measure
-    # Missing seeds are recorded as failed hits, even if another variant failed.
+    # Runs even if another variant failed. Without a filled entry, the hit is
+    # recorded as not measured; the failed seed already counts.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -100,10 +115,8 @@ jobs:
       fail-fast: false
       matrix:
         method: [cache-hit]
-        update: ["false", "true"]
     env:
       METHOD: ${{ matrix.method }}
-      APT_UPDATE: ${{ matrix.update }}
     steps: *measurement
 
   summary:
@@ -112,8 +125,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: benchmark-raw-*
           path: measurements
@@ -122,7 +137,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 benchmark/benchmark.py summarize measurements --restore-history
       - name: Preserve cumulative history
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-history
           overwrite: true

@@ -1,91 +1,250 @@
-name: Self Test
+# *******************************************************************************
+# Copyright (c) 2026 Contributors to the Eclipse Foundation
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under the
+# terms of the Apache License Version 2.0 which is available at
+# https://www.apache.org/licenses/LICENSE-2.0
+#
+# SPDX-License-Identifier: Apache-2.0
+# *******************************************************************************
+
+# Runs the action on real runners: cache miss, hit and fallback, `cache-restore: false`,
+# `mirrors`, the remaining inputs and input validation.
+name: Self test
 
 on:
   push:
-    branches: ["*"]
+    branches: [main]
   pull_request:
-    branches: ["*"]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The QEMU set of the benchmark and of SCORE's shared Bazel workflow. The
+  # runner images lack it, so every job really installs it, and
+  # `benchmark.py verify` checks the result the same way the benchmark does.
+  PACKAGES: |
+    qemu-system
+    qemu-utils
+  # Each run starts with its own cache entries. Without the attempt, so that
+  # "Re-run failed jobs" finds the entry of the earlier miss job.
+  CACHE_VERSION: test-${{ github.run_id }}
+  # Stands in for the runner image version in the cache key, so the hit jobs
+  # find the entry of the miss jobs even while GitHub rolls out a new image.
+  # If the images of the two jobs differ in their preinstalled packages, the
+  # hit can fail; rerunning the workflow fixes that.
+  IMAGE_VERSION: self-test
+  # Nothing listens on port 9, so downloads from this mirror fail immediately.
+  DEAD_MIRROR: http://127.0.0.1:9/ubuntu/
+  # The miss, hit and fallback jobs share their cache entries, so they need
+  # the same `mirrors`, which is part of the cache key. Only the runner's own
+  # mirrors, without the fallback mirrors, so that the hit and fallback jobs
+  # can make every mirror unreachable.
+  MIRRORS: default
 
 jobs:
-  test-action:
-    runs-on: ubuntu-latest
+  # Fills the cache entry that the following jobs restore.
+  miss:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Run apt-install action
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: install
+        uses: ./
+        env:
+          ImageVersion: ${{ env.IMAGE_VERSION }}
+        with:
+          packages: ${{ env.PACKAGES }}
+          cache-version: ${{ env.CACHE_VERSION }}-${{ matrix.runner }}
+          mirrors: ${{ env.MIRRORS }}
+          # Pull requests and branches other than the default do not save by default.
+          cache-save: true
+      - name: Check installation
+        env:
+          # A rerun of all jobs finds the entry of the first attempt.
+          EXPECTED_CACHE_RESULT: ${{ github.run_attempt == 1 && 'miss' || '' }}
+          CACHE_RESULT: ${{ steps.install.outputs.cache-result }}
+          PACKAGE_VERSIONS: ${{ steps.install.outputs.package-versions }}
+        run: python3 benchmark/benchmark.py verify
+
+  hit:
+    needs: miss
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A hit must not touch any mirror.
+      - name: Make the Ubuntu mirrors unreachable
+        run: echo "$DEAD_MIRROR" | sudo tee /etc/apt/apt-mirrors.txt
+      - id: install
+        uses: ./
+        env:
+          ImageVersion: ${{ env.IMAGE_VERSION }}
+        with:
+          packages: ${{ env.PACKAGES }}
+          cache-version: ${{ env.CACHE_VERSION }}-${{ matrix.runner }}
+          mirrors: ${{ env.MIRRORS }}
+      - name: Check installation
+        env:
+          EXPECTED_CACHE_RESULT: hit
+          CACHE_RESULT: ${{ steps.install.outputs.cache-result }}
+          PACKAGE_VERSIONS: ${{ steps.install.outputs.package-versions }}
+        run: python3 benchmark/benchmark.py verify
+
+  # A newer runner image has no exact entry and the mirrors fail, so the entry
+  # of the older image has to serve.
+  fallback:
+    needs: miss
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make the Ubuntu mirrors unreachable
+        run: echo "$DEAD_MIRROR" | sudo tee /etc/apt/apt-mirrors.txt
+      - id: install
+        uses: ./
+        env:
+          ImageVersion: newer-image
+        with:
+          packages: ${{ env.PACKAGES }}
+          cache-version: ${{ env.CACHE_VERSION }}-ubuntu-24.04
+          mirrors: ${{ env.MIRRORS }}
+      - name: Check installation
+        env:
+          EXPECTED_CACHE_RESULT: fallback
+          CACHE_RESULT: ${{ steps.install.outputs.cache-result }}
+          PACKAGE_VERSIONS: ${{ steps.install.outputs.package-versions }}
+        run: python3 benchmark/benchmark.py verify
+
+  without-cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: install
         uses: ./
         with:
-          packages: jq
-      - name: Verify installation
+          packages: ${{ env.PACKAGES }}
+          cache-restore: false
+          cache-save: false
+      - name: Check installation
+        env:
+          EXPECTED_CACHE_RESULT: disabled
+          CACHE_RESULT: ${{ steps.install.outputs.cache-result }}
+          PACKAGE_VERSIONS: ${{ steps.install.outputs.package-versions }}
+        run: python3 benchmark/benchmark.py verify
+
+  # apt skips the dead mirror and continues with the runner's own mirrors. The
+  # runner's mirror list is unchanged afterwards.
+  mirrors:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cp /etc/apt/apt-mirrors.txt "$RUNNER_TEMP/apt-mirrors.txt"
+      - id: install
+        uses: ./
+        with:
+          packages: ${{ env.PACKAGES }}
+          cache-restore: false
+          cache-save: false
+          mirrors: |
+            ${{ env.DEAD_MIRROR }}
+            default
+      - name: Check installation
+        env:
+          EXPECTED_CACHE_RESULT: disabled
+          CACHE_RESULT: ${{ steps.install.outputs.cache-result }}
+          PACKAGE_VERSIONS: ${{ steps.install.outputs.package-versions }}
+        run: python3 benchmark/benchmark.py verify
+      - run: diff /etc/apt/apt-mirrors.txt "$RUNNER_TEMP/apt-mirrors.txt"
+
+  # Without the cache, so that only the miss jobs fill cache entries.
+  options:
+    strategy:
+      matrix:
+        option: [recommends, mandb]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record man-db's trigger file
+        run: ls /var/lib/man-db/auto-update > "$RUNNER_TEMP/man-db-before" 2>&1 || true
+      - id: install
+        uses: ./
+        with:
+          packages: ${{ env.PACKAGES }}
+          cache-restore: false
+          cache-save: false
+          recommends: ${{ matrix.option == 'recommends' }}
+          mandb: ${{ matrix.option == 'mandb' }}
+      - name: Check installation
+        env:
+          EXPECTED_CACHE_RESULT: disabled
+          CACHE_RESULT: ${{ steps.install.outputs.cache-result }}
+          PACKAGE_VERSIONS: ${{ steps.install.outputs.package-versions }}
+        run: python3 benchmark/benchmark.py verify
+      # qemu-system-gui is a recommendation of QEMU that the runner images lack.
+      # With `mandb: false`, the action removes man-db's trigger file; with
+      # `mandb: true`, it leaves it as it was.
+      - name: Check that the option took effect
+        env:
+          OPTION: ${{ matrix.option }}
         run: |
-          # Check if jq is installed
-          jq --version || (echo "jq not installed" && exit 1)
+          gui=$(dpkg-query -W -f='${db:Status-Status}' qemu-system-gui 2>/dev/null || true)
+          if [ "$OPTION" = recommends ]; then
+            test "$gui" = installed
+            test ! -e /var/lib/man-db/auto-update
+          else
+            test "$gui" != installed
+            ls /var/lib/man-db/auto-update 2>&1 | diff "$RUNNER_TEMP/man-db-before" -
+          fi
 
-  install-jq-default:
-    name: Install jq (default params)
-    runs-on: ubuntu-latest
+  # Invalid inputs fail before anything is restored or installed.
+  invalid-input:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Run apt-install action (default params)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: install
+        continue-on-error: true
         uses: ./
         with:
-          packages: jq
-      - name: Verify installation
-        run: jq --version || (echo "jq not installed" && exit 1)
-
-  install-jq-cache-false:
-    name: Install jq (cache false)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Run apt-install action (cache false)
-        uses: ./
-        with:
-          packages: jq
-          cache: false
-      - name: Verify installation
-        run: jq --version || (echo "jq not installed" && exit 1)
-
-  install-jq-mandb-true:
-    name: Install jq (mandb true)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Run apt-install action (mandb true)
-        uses: ./
-        with:
-          packages: jq
-          mandb: true
-      - name: Verify installation
-        run: jq --version || (echo "jq not installed" && exit 1)
-
-  install-jq-apt-update:
-    name: Install jq (apt_update true)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Run apt-install action (apt_update true)
-        uses: ./
-        with:
-          packages: jq
-          apt_update: true
-      - name: Verify installation
-        run: jq --version || (echo "jq not installed" && exit 1)
-
-  install-jq-recommends:
-    name: Install jq (recommends true)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Run apt-install action (recommends true)
-        uses: ./
-        with:
-          packages: jq
-          recommends: true
-      - name: Verify installation
-        run: jq --version || (echo "jq not installed" && exit 1)
+          packages: ${{ env.PACKAGES }}
+          cache-restore: "yes"
+      - name: Check result
+        env:
+          OUTCOME: ${{ steps.install.outcome }}
+        run: |
+          test "$OUTCOME" = failure
+          ! command -v qemu-img
