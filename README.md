@@ -173,15 +173,17 @@ apply to amd64 runners only.
 ## Migrating from v1
 
 ```diff
-       - uses: eclipse-score/apt-install@v2.0.0
+-      - uses: eclipse-score/apt-install@v1
++      - uses: eclipse-score/apt-install@v2.0.0
          with:
--          packages: doxygen graphviz
+           packages: doxygen graphviz
 -          apt_update: true
 -          cache: false
-+          packages: |
-+            doxygen
-+            graphviz
 ```
+
+Workflows that still pass `apt_update` or `cache` keep running: GitHub only
+warns about unexpected inputs. `cache: false` then no longer switches the
+cache off.
 
 - Remove `apt_update`. A download always refreshes the package lists first,
   and a cache hit needs none. After a hit the lists stay as the runner image
@@ -196,7 +198,7 @@ apply to amd64 runners only.
   `/etc/apt/apt-mirrors.txt`; the action has them built in.
 - The action now needs Python 3.12, so Ubuntu 22.04 runners no longer work.
 - The cache format changed, so the first run downloads once.
-- Space-separated `packages` still work, but one package per line reads better.
+- Space-separated `packages` keep working.
 - `packages` takes only plain entries: no apt options, no removals (`pkg-`)
   and no wildcards such as `pkg=1.2.*`.
 
