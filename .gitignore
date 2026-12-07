@@ -1,0 +1,5 @@
+__pycache__/
+.venv/
+.benchmark-dependencies/
+# Benchmark outputs written to the working directory
+/benchmark-*

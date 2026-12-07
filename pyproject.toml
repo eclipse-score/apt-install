@@ -1,0 +1,47 @@
+# *******************************************************************************
+# Copyright (c) 2026 Contributors to the Eclipse Foundation
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under the
+# terms of the Apache License Version 2.0 which is available at
+# https://www.apache.org/licenses/LICENSE-2.0
+#
+# SPDX-License-Identifier: Apache-2.0
+# *******************************************************************************
+
+[project]
+name = "apt-install"
+version = "0.0.0"
+description = "Development environment of the eclipse-score/apt-install GitHub Action"
+# The action runs with the runner's python3: 3.12 on Ubuntu 24.04.
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pyrefly>=1.5.2", "pytest>=9.2.0", "ruff>=0.17.6"]
+
+[tool.uv]
+# The scripts run from the action checkout with the standard library only.
+package = false
+
+[tool.pytest]
+testpaths = ["tests"]
+pythonpath = ["src", "benchmark"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["B", "C4", "E", "F", "I", "RUF", "SIM", "UP", "W"]
+# GitHub names the runner image variables ImageOS and ImageVersion.
+ignore = ["SIM112"]
+# The Markdown report marks missing values with an en dash.
+allowed-confusables = ["–"]
+
+[tool.pyrefly]
+project-includes = ["src", "benchmark", "tests"]
+search-path = ["src", "benchmark"]
+python-version = "3.12"
